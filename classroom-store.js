@@ -44,11 +44,14 @@ export async function openStore(env = process.env) {
           await client.query("BEGIN");
           // Serialize joins per room across connections and server instances.
           const rooms = await query(
-            "SELECT code FROM rooms WHERE code=? FOR UPDATE",
-            [code],
+            "SELECT code FROM rooms WHERE code=? AND expires>? FOR UPDATE",
+            [code, Date.now()],
             client,
           );
-          if (!rooms.length) throw Error("Room expired");
+          if (!rooms.length) {
+            await client.query("ROLLBACK");
+            return undefined;
+          }
           const prior = await query(
             "SELECT seat FROM seats WHERE code=? AND token=?",
             [code, token],
@@ -93,6 +96,13 @@ export async function openStore(env = process.env) {
       // Keep the SQLite transaction synchronous: no other request can interleave.
       db.exec("BEGIN IMMEDIATE");
       try {
+        const room = db
+          .prepare("SELECT code FROM rooms WHERE code=? AND expires>?")
+          .get(code, Date.now());
+        if (!room) {
+          db.exec("ROLLBACK");
+          return undefined;
+        }
         let seat = db
           .prepare("SELECT seat FROM seats WHERE code=? AND token=?")
           .get(code, token)?.seat;

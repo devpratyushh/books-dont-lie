@@ -3,7 +3,26 @@ import { randomBytes } from "node:crypto";
 import { openStore } from "./classroom-store.js";
 import { makeCase, seedFor } from "./src/lib/cases.js";
 const db = await openStore();
-export const closeClassroomStore = () => db.close();
+let cleanup;
+function cleanExpiredRooms() {
+  if (cleanup) return;
+  cleanup = (async () => {
+    await db.query("DELETE FROM rooms WHERE expires <= ?", [Date.now()]);
+    await db.query("DELETE FROM results WHERE code NOT IN (SELECT code FROM rooms)");
+    await db.query("DELETE FROM seats WHERE code NOT IN (SELECT code FROM rooms)");
+  })()
+    .catch(() => console.error("Classroom database cleanup failed"))
+    .finally(() => {
+      cleanup = undefined;
+    });
+}
+cleanExpiredRooms();
+const cleanupTimer = setInterval(cleanExpiredRooms, 60 * 60 * 1000).unref();
+export async function closeClassroomStore() {
+  clearInterval(cleanupTimer);
+  await cleanup;
+  await db.close();
+}
 // Bound memory and use socket addresses, never untrusted forwarded headers.
 const buckets = new Map();
 function limited(key, limit) {
@@ -24,6 +43,10 @@ export async function classroom(req, res, next) {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Type", "application/json");
   const send = (data) => res.end(JSON.stringify(data));
+  const fail = (status, error) => {
+    res.statusCode = status;
+    return send({ error });
+  };
   const ip = req.socket.remoteAddress || "local";
   const throttle = () => {
     res.statusCode = 429;
@@ -34,38 +57,46 @@ export async function classroom(req, res, next) {
   // from individual student retries and instructor requests.
   if (limited("traffic:" + ip, 12000)) return throttle();
   try {
-    if (
-      req.method !== "POST" ||
-      (req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() !==
-        "application/json"
-    )
-      throw Error();
-    let input = "";
-    for await (const chunk of req) {
-      input += chunk;
-      if (input.length > 16000) throw Error();
+    if (req.method !== "POST") {
+      res.setHeader("Allow", "POST");
+      return fail(405, "Use POST for classroom requests.");
     }
-    let {
+    if ((req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() !== "application/json")
+      return fail(415, "Classroom requests must be JSON.");
+    let input = "";
+    let size = 0;
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      size += chunk.length;
+      if (size > 16000) {
+        req.resume();
+        return fail(413, "The classroom request is too large.");
+      }
+      input += chunk;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(input);
+    } catch {
+      return fail(400, "The classroom request contains invalid JSON.");
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload))
+      return fail(400, "The classroom request must be a JSON object.");
+    const {
       action,
       code,
       secret,
-      seat,
+      seat: submittedSeat,
       token,
       record,
       support,
       reveal,
       hard,
       commitFirst,
-    } = JSON.parse(input);
+    } = payload;
+    if (!["create", "dashboard", "join", "submit"].includes(action))
+      return fail(400, "Unknown classroom action.");
     if (action !== "join" && action !== "submit" && limited("admin:" + ip, 120))
       return throttle();
-    await db.query("DELETE FROM rooms WHERE expires < ?", [Date.now()]);
-    await db.query(
-      "DELETE FROM results WHERE code NOT IN (SELECT code FROM rooms)",
-    );
-    await db.query(
-      "DELETE FROM seats WHERE code NOT IN (SELECT code FROM rooms)",
-    );
     if (action === "create") {
       const key = randomBytes(18).toString("hex"),
         room = randomBytes(5).toString("hex").toUpperCase();
@@ -80,9 +111,15 @@ export async function classroom(req, res, next) {
       ]);
       return send({ code: room, secret: key });
     }
-    const [row] = await db.query("SELECT * FROM rooms WHERE code=?", [code]);
-    if (!row) throw Error();
-    if (action === "dashboard" && secret === row.secret)
+    const roomUnavailable = () => fail(404, "Class not found or expired. Check the class code.");
+    if (typeof code !== "string") return roomUnavailable();
+    const [row] = await db.query(
+      "SELECT * FROM rooms WHERE code=? AND expires>?",
+      [code, Date.now()],
+    );
+    if (!row) return roomUnavailable();
+    if (action === "dashboard") {
+      if (secret !== row.secret) return fail(403, "Check your instructor key.");
       return send({
         support: Boolean(row.support & 1),
         reveal: Boolean(row.support & 2),
@@ -92,15 +129,17 @@ export async function classroom(req, res, next) {
           await db.query("SELECT data FROM results WHERE code=?", [code])
         ).map((r) => JSON.parse(r.data)),
       });
+    }
     if (action === "join") {
       if (typeof token !== "string" || !/^[0-9a-f-]{36}$/.test(token))
-        throw Error();
+        return fail(400, "Could not identify this browser. Try joining the class again.");
       if (
         limited("join:" + code + ":" + ip, 3000) ||
         limited("retry:" + code + ":" + token, 20)
       )
         return throttle();
-      seat = await db.reserve(code, token);
+      const seat = await db.reserve(code, token);
+      if (seat === undefined) return roomUnavailable();
       if (!seat) {
         res.statusCode = 409;
         return send({ error: "This class has reached its 999-seat limit." });
@@ -115,6 +154,7 @@ export async function classroom(req, res, next) {
       });
     }
     if (action === "submit") {
+      const seat = submittedSeat;
       if (
         !Number.isInteger(seat) ||
         seat < 1 ||
@@ -127,8 +167,10 @@ export async function classroom(req, res, next) {
           )
         ).length
       )
-        throw Error();
+        return fail(403, "This seat could not be verified. Rejoin the class before submitting.");
       if (limited("submit:" + code + ":" + seat, 20)) return throttle();
+      if (!record || typeof record !== "object" || Array.isArray(record))
+        return fail(400, "The classroom report is missing or invalid.");
       const { preScore, postScore, hintsUsed, errors, crisisChoice, feedback } =
         record;
       if (
@@ -136,22 +178,26 @@ export async function classroom(req, res, next) {
           (x) => Number.isInteger(x) && x >= 0 && x <= 5,
         )
       )
-        throw Error();
+        return fail(400, "The classroom report contains invalid scores or hint counts.");
       const scenario = makeCase(
         seedFor(code, seat),
         null,
         row.support & 1 ? "guided" : row.support & 4 ? "hard" : "standard",
       );
-      const auditRecords =
-        record.audits === undefined
-          ? []
-          : validateAuditRecords(record.audits, scenario.events, scenario.seed);
+      let auditRecords = [];
+      if (record.audits !== undefined) {
+        try {
+          auditRecords = validateAuditRecords(record.audits, scenario.events, scenario.seed);
+        } catch {
+          return fail(400, "The classroom report contains invalid audit records.");
+        }
+      }
       if (!scenario.events[7].choices.some((x) => x.id === crisisChoice))
-        throw Error();
+        return fail(400, "The classroom report contains an invalid crisis choice.");
       const audits = Array.isArray(record.events)
         ? record.events.filter(
             (e) =>
-              e.auditDecision === "accepted" || e.auditDecision === "rejected",
+              e?.auditDecision === "accepted" || e?.auditDecision === "rejected",
           )
         : [];
       const summary = {
@@ -183,9 +229,8 @@ export async function classroom(req, res, next) {
       );
       return send({ ok: true });
     }
-    throw Error();
   } catch {
-    res.statusCode = 400;
-    send({ error: "Check your class code, seat or instructor key." });
+    console.error("Classroom request failed unexpectedly");
+    return fail(503, "The classroom service is temporarily unavailable. Try again shortly.");
   }
 }

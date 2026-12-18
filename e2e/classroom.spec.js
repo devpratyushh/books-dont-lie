@@ -156,7 +156,7 @@ test("classroom keys and optional reporting", async ({ request }) => {
   const keys = await (await post({ action: "create" })).json();
   const seat = { code: keys.code, seat: 1, token: randomUUID() };
   expect((await post({ action: "join", ...seat })).ok()).toBeTruthy();
-  expect((await post({ action: "dashboard", ...seat })).status()).toBe(400);
+  expect((await post({ action: "dashboard", ...seat })).status()).toBe(403);
   await post({
     action: "submit",
     ...seat,

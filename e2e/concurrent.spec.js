@@ -56,7 +56,7 @@ test("simultaneous classrooms keep seats and cases distinct behind one IP", asyn
         crisisChoice: "bank",
       },
     });
-  expect((await submit(0, assigned[1].seat)).status).toBe(400);
+  expect((await submit(0, assigned[1].seat)).status).toBe(403);
   const submitted = await Promise.all(
     assigned.map((row, i) => submit(i, row.seat)),
   );

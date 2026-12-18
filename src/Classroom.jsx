@@ -1,11 +1,12 @@
 import { AuditResults } from "./AuditResults";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { seedFor, makeCase, balances, money } from "./lib/cases";
-export async function request(payload) {
+export async function request(payload, signal) {
   let r;
   try {
     r = await fetch("/classroom", {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
@@ -35,11 +36,56 @@ export function Room({ teacher, onJoin, onClose }) {
   const [auto, setAuto] = useState(true);
   const [projector, setProjector] = useState(false);
   const [teacherStep, setTeacherStep] = useState("setup");
+  const dashboardRequest = useRef(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState(null);
+  const dashboardOpen = results !== null;
+
+  useEffect(() => () => dashboardRequest.current?.abort(), []);
+
+  async function refreshDashboard() {
+    if (dashboardRequest.current) return;
+    const controller = new AbortController();
+    dashboardRequest.current = controller;
+    setRefreshing(true);
+    try {
+      const data = await request(
+        { action: "dashboard", code, secret },
+        AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+      );
+      if (controller.signal.aborted) return;
+      R(data.results);
+      H(data.support);
+      setReveal(data.reveal);
+      setHard(data.hard);
+      setCommitFirst(data.commitFirst);
+      setLastUpdated(new Date());
+      E("");
+    } catch (error) {
+      if (!controller.signal.aborted) E(error.message);
+    } finally {
+      if (dashboardRequest.current === controller) {
+        dashboardRequest.current = null;
+        if (!controller.signal.aborted) setRefreshing(false);
+      }
+    }
+  }
+
   useEffect(() => {
-    if (!teacher || !auto || results === null || !code || !secret) return;
-    const timer = setInterval(() => run("dashboard"), 15000);
+    if (!teacher || !auto || !dashboardOpen || !code || !secret) return;
+    const timer = setInterval(refreshDashboard, 15000);
     return () => clearInterval(timer);
-  }, [teacher, auto, code, secret, results !== null]);
+  }, [teacher, auto, code, secret, dashboardOpen]);
+
+  function resetDashboard() {
+    dashboardRequest.current?.abort();
+    dashboardRequest.current = null;
+    setRefreshing(false);
+    setLastUpdated(null);
+    R(null);
+    E("");
+  }
+
   async function run(action) {
     E("");
     try {
@@ -68,13 +114,6 @@ export function Room({ teacher, onJoin, onClose }) {
         K(data.secret);
         R([]);
         setTeacherStep("created");
-      }
-      if (action === "dashboard") {
-        R(data.results);
-        H(data.support);
-        setReveal(data.reveal);
-        setHard(data.hard);
-        setCommitFirst(data.commitFirst);
       }
       if (action === "join") {
         S(data.seat);
@@ -171,7 +210,7 @@ export function Room({ teacher, onJoin, onClose }) {
         <button
           onClick={() => {
             setTeacherStep("setup");
-            R(null);
+            resetDashboard();
             C("");
             K("");
           }}
@@ -199,7 +238,7 @@ export function Room({ teacher, onJoin, onClose }) {
             value={code}
             onChange={(e) => {
               C(e.target.value.toUpperCase().trim());
-              R(null);
+              resetDashboard();
             }}
           />
         </label>
@@ -210,7 +249,7 @@ export function Room({ teacher, onJoin, onClose }) {
               value={secret}
               onChange={(e) => {
                 K(e.target.value);
-                R(null);
+                resetDashboard();
               }}
             />
           </label>
@@ -222,7 +261,10 @@ export function Room({ teacher, onJoin, onClose }) {
             with the instructor. Each seat keeps its latest submission.
           </p>
         )}
-        <button onClick={() => run(teacher ? "dashboard" : "join")}>
+        <button
+          disabled={teacher && refreshing}
+          onClick={() => (teacher ? refreshDashboard() : run("join"))}
+        >
           {teacher ? "Open or refresh dashboard" : "Join and start pre-test"}
         </button>
       </div>
@@ -240,6 +282,19 @@ export function Room({ teacher, onJoin, onClose }) {
             />
             Auto-refresh every 15 seconds
           </label>
+          <p>
+            {lastUpdated ? (
+              <>
+                Last updated{" "}
+                <time dateTime={lastUpdated.toISOString()}>
+                  {lastUpdated.toLocaleTimeString()}
+                </time>
+              </>
+            ) : (
+              "Waiting for the first dashboard refresh."
+            )}
+            {refreshing && " Refreshing…"}
+          </p>
           <h3>{results.length} reports received</h3>
           <button onClick={() => exportClass(results)}>Export class CSV</button>
           <ClassSummary results={results} totals={totals} />
